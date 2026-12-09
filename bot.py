@@ -1,11 +1,14 @@
 import html
 import http.cookiejar
+import json
 import os
 import re
 import shutil
 import signal
+import subprocess
 import threading
 import time
+import urllib.parse
 import urllib.request
 import uuid
 from collections import OrderedDict
@@ -15,6 +18,13 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import telebot
 import yt_dlp
 from telebot import types
+
+try:
+    from yt_dlp.networking.impersonate import ImpersonateTarget
+
+    IMPERSONATE_TARGET = ImpersonateTarget.from_str("chrome")
+except Exception:
+    IMPERSONATE_TARGET = None
 
 # ================= CONFIGURATION =================
 BOT_TOKEN = os.environ["BOT_TOKEN"]
@@ -39,7 +49,7 @@ AUDIO_QUALITIES = ("320", "192", "128")
 
 DESKTOP_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 )
 
 
@@ -55,7 +65,7 @@ def _on_sigterm(signum, frame):
 signal.signal(signal.SIGTERM, _on_sigterm)
 
 
-# ================= OPTIONAL COOKIES SETUP =================
+# ================= OPTIONAL COOKIES (NOT REQUIRED) =================
 def _write_cookie_file(env_name, path):
     raw = os.environ.get(env_name, "").strip()
     if not raw:
@@ -108,12 +118,19 @@ def detect_platform(url):
     return None
 
 
+def clean_social_url(url):
+    platform = detect_platform(url)
+    if platform == "Instagram":
+        return url.split("?")[0]
+    return url
+
+
 def extract_url(text):
     m = re.search(r"https?://\S+", text or "")
     if not m:
         return None
     url = m.group(0).strip("()[]<>.,")
-    return url if detect_platform(url) else None
+    return clean_social_url(url) if detect_platform(url) else None
 
 
 def save_pending_link(url):
@@ -159,11 +176,16 @@ def audio_quality_kb(link_key):
     return kb
 
 
-# ================= PHOTO DOWNLOAD ENGINE (Instagram & Facebook) =================
+# ================= COOKIE-FREE HTTP & INSTAGRAM EXTRACTORS =================
 def _unescape_url(u):
     u = html.unescape(u)
     u = u.replace("\\/", "/").replace("\\u0026", "&").replace("\\u003d", "=")
     return u.strip()
+
+
+def _extract_ig_shortcode(url):
+    m = re.search(r"instagram\.com/(?:[^/]+/)?(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)", url)
+    return m.group(1) if m else None
 
 
 def _build_opener(cookie_file=None):
@@ -178,22 +200,184 @@ def _build_opener(cookie_file=None):
     return urllib.request.build_opener(*handlers)
 
 
-def _http_fetch_text(url, cookie_file=None, ua=DESKTOP_UA):
+def _http_fetch_text(url, cookie_file=None, ua=DESKTOP_UA, extra_headers=None, data=None):
     opener = _build_opener(cookie_file)
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": ua,
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": "en-US,en;q=0.9",
-        },
-    )
+    headers = {
+        "User-Agent": ua,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    if extra_headers:
+        headers.update(extra_headers)
+    req = urllib.request.Request(url, data=data, headers=headers)
     with opener.open(req, timeout=15) as resp:
         final_url = resp.geturl()
-        body = resp.read(2_500_000).decode("utf-8", errors="ignore")
+        body = resp.read(3_000_000).decode("utf-8", errors="ignore")
         return final_url, body
 
 
+def _find_instagram_video_no_cookies(url):
+    code = _extract_ig_shortcode(url)
+    if not code:
+        return None, None
+
+    # Method 1: Public Embed Captioned Page (works without login)
+    for path_type in ("p", "reel"):
+        embed_url = f"https://www.instagram.com/{path_type}/{code}/embed/captioned/"
+        try:
+            _, body = _http_fetch_text(
+                embed_url,
+                cookie_file=IG_COOKIE_FILE,
+                extra_headers={
+                    "Referer": "https://www.instagram.com/",
+                    "Sec-Fetch-Dest": "iframe",
+                    "Sec-Fetch-Mode": "navigate",
+                },
+            )
+            for pat in (
+                r'"video_url"\s*:\s*"(https?:\\?/\\?/[^"]+)"',
+                r'<video[^>]+src="(https?://[^"]+)"',
+                r'"contentUrl"\s*:\s*"(https?:\\?/\\?/[^"]+)"',
+            ):
+                m = re.search(pat, body)
+                if m:
+                    v_url = _unescape_url(m.group(1))
+                    if v_url.startswith("http"):
+                        title_m = re.search(r'"caption"\s*:\s*"([^"]{1,100})"', body)
+                        title = title_m.group(1) if title_m else f"Instagram Reel ({code})"
+                        return v_url, title
+        except Exception:
+            continue
+
+    # Method 2: Public GraphQL endpoint (no session required for public reels)
+    try:
+        variables = json.dumps({"shortcode": code})
+        payload = f"variables={urllib.parse.quote(variables)}&doc_id=24368985919464652".encode("utf-8")
+        _, body = _http_fetch_text(
+            "https://www.instagram.com/graphql/query",
+            cookie_file=IG_COOKIE_FILE,
+            data=payload,
+            extra_headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "X-IG-App-ID": "936619743392459",
+                "X-Requested-With": "XMLHttpRequest",
+                "Referer": f"https://www.instagram.com/reel/{code}/",
+                "Origin": "https://www.instagram.com",
+            },
+        )
+        m = re.search(r'"video_url"\s*:\s*"(https?:\\?/\\?/[^"]+)"', body)
+        if m:
+            v_url = _unescape_url(m.group(1))
+            if v_url.startswith("http"):
+                return v_url, f"Instagram Reel ({code})"
+    except Exception:
+        pass
+
+    return None, None
+
+
+def _download_ig_direct_fallback(url, fmt_type, quality, out_dir):
+    v_url, title = _find_instagram_video_no_cookies(url)
+    if not v_url:
+        return None
+
+    os.makedirs(out_dir, exist_ok=True)
+    raw_mp4 = os.path.join(out_dir, "ig_raw.mp4")
+
+    opener = _build_opener(IG_COOKIE_FILE)
+    req = urllib.request.Request(
+        v_url,
+        headers={
+            "User-Agent": DESKTOP_UA,
+            "Referer": "https://www.instagram.com/",
+        },
+    )
+    with opener.open(req, timeout=25) as resp, open(raw_mp4, "wb") as f:
+        total = 0
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > 65 * 1024 * 1024:
+                return None
+            f.write(chunk)
+
+    if not os.path.exists(raw_mp4) or os.path.getsize(raw_mp4) < 5000:
+        return None
+
+    is_audio = fmt_type == "a"
+    final_path = raw_mp4
+    actual_q = f"{quality}p"
+
+    if is_audio:
+        if HAS_FFMPEG:
+            mp3_path = os.path.join(out_dir, "ig_audio.mp3")
+            subprocess.run(
+                ["ffmpeg", "-y", "-i", raw_mp4, "-vn", "-b:a", f"{quality}k", mp3_path],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            if os.path.exists(mp3_path) and os.path.getsize(mp3_path) > 1000:
+                final_path = mp3_path
+                actual_q = f"{quality} kbps MP3"
+            else:
+                actual_q = "Original Audio"
+        else:
+            actual_q = "Original Audio"
+    else:
+        size_mb = os.path.getsize(raw_mp4) / (1024 * 1024)
+        target_h = int(quality)
+        if HAS_FFMPEG and (target_h <= 480 or size_mb > 48.0):
+            scaled_mp4 = os.path.join(out_dir, "ig_scaled.mp4")
+            h_val = min(target_h, 480) if size_mb > 48.0 else target_h
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-i",
+                    raw_mp4,
+                    "-vf",
+                    f"scale=-2:'min({h_val},ih)'",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-crf",
+                    "26",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "128k",
+                    scaled_mp4,
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            if os.path.exists(scaled_mp4) and os.path.getsize(scaled_mp4) > 5000:
+                final_path = scaled_mp4
+                actual_q = f"{h_val}p"
+        else:
+            actual_q = "Original HD"
+
+    size_mb = os.path.getsize(final_path) / (1024 * 1024)
+    if size_mb > 49.5:
+        return None
+
+    return {
+        "path": final_path,
+        "title": (title or "Instagram Video")[:80],
+        "duration": 0,
+        "platform": "Instagram",
+        "quality_label": actual_q,
+        "size_mb": size_mb,
+        "is_audio": is_audio,
+    }
+
+
+# ================= PHOTO DOWNLOAD ENGINE (Instagram & Facebook) =================
 def _extract_og_images(page_html):
     found = []
     patterns = (
@@ -228,9 +412,9 @@ def _find_instagram_photos(url):
     candidates = []
     bad = ("s150x150", "p150x150", "profile_pic", "static.cdninstagram.com", "rsrc.php", "sprite")
 
-    m_code = re.search(r"instagram\.com/(?:p|reel|tv)/([A-Za-z0-9_-]+)", url)
-    if m_code:
-        embed_url = f"https://www.instagram.com/p/{m_code.group(1)}/embed/captioned/"
+    code = _extract_ig_shortcode(url)
+    if code:
+        embed_url = f"https://www.instagram.com/p/{code}/embed/captioned/"
         try:
             _, body = _http_fetch_text(embed_url, cookie_file=IG_COOKIE_FILE)
             for m in re.findall(r'"display_url"\s*:\s*"(https?:\\?/\\?/[^"]+)"', body):
@@ -286,10 +470,8 @@ def _find_facebook_photos(url):
 
 def _fallback_ytdlp_thumbnail(url, platform):
     opts = {"quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True}
-    if platform == "Instagram" and IG_COOKIE_FILE:
-        opts["cookiefile"] = IG_COOKIE_FILE
-    elif platform == "Facebook" and FB_COOKIE_FILE:
-        opts["cookiefile"] = FB_COOKIE_FILE
+    if IMPERSONATE_TARGET is not None:
+        opts["impersonate"] = IMPERSONATE_TARGET
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
@@ -345,7 +527,7 @@ def download_photos(url, out_dir):
     if not img_urls:
         return (
             None,
-            f"🔒 {platform} போட்டோவை எடுக்க முடியவில்லை. இது Private போஸ்டாக இருக்கலாம் அல்லது Cookies தேவைப்படலாம்.",
+            f"❌ {platform} போட்டோவை எடுக்க முடியவில்லை. இது Private போஸ்டாக இருக்கலாம்; வேறு Public போஸ்ட் லிங்க் அனுப்பவும்.",
         )
 
     saved_paths = []
@@ -400,6 +582,20 @@ def pick_output_file(out_dir, is_audio):
     return files[0]
 
 
+def _run_ytdlp(url, opts):
+    if IMPERSONATE_TARGET is not None:
+        opts_imp = dict(opts)
+        opts_imp["impersonate"] = IMPERSONATE_TARGET
+        try:
+            with yt_dlp.YoutubeDL(opts_imp) as ydl:
+                return ydl.extract_info(url, download=True)
+        except Exception as e:
+            if "impersonate" not in str(e).lower():
+                raise
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        return ydl.extract_info(url, download=True)
+
+
 def download_media(url, fmt_type, quality, out_dir):
     platform = detect_platform(url)
     os.makedirs(out_dir, exist_ok=True)
@@ -416,6 +612,9 @@ def download_media(url, fmt_type, quality, out_dir):
         "retries": 2,
         "http_headers": {"User-Agent": DESKTOP_UA},
     }
+
+    if platform == "YouTube":
+        opts["extractor_args"] = {"youtube": {"player_client": ["tv", "web_embedded", "web"]}}
 
     if HAS_FFMPEG:
         if is_audio:
@@ -436,16 +635,16 @@ def download_media(url, fmt_type, quality, out_dir):
     elif platform == "Facebook" and FB_COOKIE_FILE:
         opts["cookiefile"] = FB_COOKIE_FILE
 
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=True)
+    try:
+        info = _run_ytdlp(url, opts)
         if not info:
-            return None, "விவரம் கிடைக்கவில்லை."
+            raise RuntimeError("Empty info")
         if "entries" in info and info["entries"]:
             info = info["entries"][0]
 
         filepath = pick_output_file(out_dir, is_audio)
         if not filepath:
-            return None, "கோப்பைப் பதிவிறக்க முடியவில்லை."
+            raise RuntimeError("No output file")
 
         size_mb = os.path.getsize(filepath) / (1024 * 1024)
         if size_mb > 49.5:
@@ -470,20 +669,28 @@ def download_media(url, fmt_type, quality, out_dir):
             "is_audio": is_audio,
         }, None
 
+    except Exception as e:
+        # Cookie-free Instagram fallback when yt-dlp hits Instagram's anonymous wall
+        if platform == "Instagram":
+            fb_item = _download_ig_direct_fallback(url, fmt_type, quality, out_dir)
+            if fb_item:
+                return fb_item, None
+        raise e
+
 
 def classify_error(err_text, platform):
     low = str(err_text).lower()
     if "no video" in low or "no formats found" in low:
         return "🖼 இது போட்டோ போஸ்ட் போல் தெரிகிறது! லிங்க்கை அனுப்பி <b>🖼 Photo</b> பட்டனைத் தட்டவும்."
-    if "sign in" in low or "not a bot" in low or "login required" in low or "cookies" in low:
-        return (
-            f"🔒 {platform} இந்த லிங்க்கைத் தடுக்கிறது (Login/Bot Check).\n"
-            "Render-இல் Cookies சேர்த்தால் இது சரியாகும்."
-        )
     if "private" in low or "unavailable" in low:
         return "❌ இது Private போஸ்ட் அல்லது நீக்கப்பட்ட லிங்க். Public லிங்க் அனுப்பவும்."
     if "larger than" in low or "max-filesize" in low:
         return "⚠️ இந்த குவாலிட்டியில் அளவு 50 MB-ஐ விடப் பெரியது. குறைந்த குவாலிட்டி (480p/360p) தேர்ந்தெடுக்கவும்."
+    if "sign in" in low or "not a bot" in low or "login required" in low or "empty media" in low:
+        return (
+            f"⚠️ {platform} இந்த லிங்க்கைத் தற்காலிகமாகத் தடுக்கிறது.\n"
+            "இது Private கணக்காக இருக்கலாம் அல்லது சில நிமிடங்கள் கழித்து மீண்டும் முயற்சிக்கவும்."
+        )
     return "❌ டவுன்லோட் செய்ய முடியவில்லை. வேறு குவாலிட்டி அல்லது Public லிங்க் முயற்சிக்கவும்."
 
 
@@ -735,7 +942,7 @@ def on_callback(c):
 
 if __name__ == "__main__":
     threading.Thread(target=run_health, daemon=True).start()
-    print(f"{BOT_NAME} (Video, Audio & Photo) started...")
+    print(f"{BOT_NAME} (Cookie-Free Video, Audio & Photo) started...")
     time.sleep(2)
     while not SHUTDOWN:
         try:
